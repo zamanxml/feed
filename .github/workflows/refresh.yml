@@ -1,0 +1,75 @@
+name: refresh
+
+# Link dla klientów (kompre.xml / kompre_en.xml) kopiuje pliki z generatora zamanxml/1 (dane z API Shopera).
+# Główny wyzwalacz: generator odpala ten workflow zaraz po każdym swoim przebiegu.
+# Cron niżej to tylko zapas 2 razy dziennie.
+on:
+  schedule:
+    - cron: "30 4 * * *"
+    - cron: "30 16 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: refresh
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # Pobieranie przez API GitHuba (bez pamięci podręcznej raw.githubusercontent.com,
+      # która potrafi przez kilka minut oddawać poprzednią wersję pliku).
+      - name: Download
+        env:
+          SOURCE_URL: ${{ secrets.SOURCE_URL }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          get() {
+            if [[ "$1" == https://api.github.com/* ]]; then
+              curl -fsSL --retry 3 --retry-delay 20 -H "Authorization: Bearer $GH_TOKEN" \
+                -H "Accept: application/vnd.github.raw" -o "$2" "$1"
+            else
+              curl -fsSL --retry 3 --retry-delay 20 -o "$2" "$1"
+            fi
+          }
+          get "$SOURCE_URL" /tmp/new.xml
+          size=$(stat -c%s /tmp/new.xml)
+          echo "size: $size"
+          [ "$size" -gt 100000 ] || { echo "File too small, keeping old copy"; exit 1; }
+          python3 -c "import xml.etree.ElementTree as E; E.parse('/tmp/new.xml')"
+          # Wersja angielska z generatora (1.xml -> 1_en.xml); jeśli jej nie ma, tłumaczymy tutaj.
+          EN_URL="${SOURCE_URL/1.xml/1_en.xml}"
+          if [ "$EN_URL" != "$SOURCE_URL" ] && get "$EN_URL" /tmp/en_src.xml \
+             && python3 -c "import xml.etree.ElementTree as E; E.parse('/tmp/en_src.xml')"; then
+            echo "EN: z generatora"
+          else
+            rm -f /tmp/en_src.xml
+            echo "EN: tłumaczę lokalnie"
+          fi
+
+      - name: Publish
+        run: |
+          cp /tmp/new.xml kompre.xml
+          if [ -f /tmp/en_src.xml ]; then
+            cp /tmp/en_src.xml kompre_en.xml
+          elif python3 translate_en.py kompre.xml /tmp/en.xml && python3 -c "import xml.etree.ElementTree as E; E.parse('/tmp/en.xml')"; then
+            cp /tmp/en.xml kompre_en.xml
+          else
+            echo "::warning::English feed failed, keeping previous kompre_en.xml"
+          fi
+          touch .nojekyll
+          git add -A
+          if git diff --cached --quiet; then echo "No changes"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan tmp
+          git add -A
+          git commit -q -m "update $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push -f origin tmp:main
